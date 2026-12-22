@@ -24,7 +24,7 @@ from torch_geometric.loader import NeighborLoader
 
 
 def feature_propagation(edge_index, features, observable_mask, num_nodes,
-                        num_iterations=40, device='cpu'):
+                        num_iterations=40, device='cpu', alpha=0.0):
     """
     Reconstruct missing features via iterative diffusion.
 
@@ -33,6 +33,10 @@ def feature_propagation(edge_index, features, observable_mask, num_nodes,
         features: [N, D] features (missing rows already zeroed)
         observable_mask: [N] bool, True for observable nodes
         num_iterations: diffusion steps (paper uses ~40)
+        alpha: restart probability. 0 (default) = plain Feature Propagation, unchanged.
+               >0 = clamped personalized-PageRank diffusion: x <- (1-alpha) A x + alpha x0
+               (x0 = zero-filled input), observed rows still reset every step. Weights
+               nearby observed neighbours more; far-from-observed rows shrink toward 0.
 
     Returns:
         propagated: [N, D] reconstructed features
@@ -59,8 +63,11 @@ def feature_propagation(edge_index, features, observable_mask, num_nodes,
     known = features[observable_mask].clone().to(device)
     obs_idx = observable_mask.nonzero(as_tuple=True)[0].to(device)
 
+    x0 = x.clone() if alpha > 0 else None
     for _ in range(num_iterations):
         x = torch.sparse.mm(A, x)
+        if alpha > 0:
+            x = (1 - alpha) * x + alpha * x0
         x[obs_idx] = known  # reset known entries (boundary condition)
 
     return x
@@ -85,7 +92,8 @@ class SAGEClassifier(nn.Module):
 def train_FP(graph, features, labels, observable_id, masked_id, vali_id, test_id,
              num_classes, device, hidden=256, dropout=0.5, lr=0.01,
              weight_decay=5e-4, epochs=200, patience=20, batch_size=512,
-             fp_iterations=40, log_path=None, weights_path=None):
+             fp_iterations=40, log_path=None, weights_path=None, train_id=None, lr_schedule='none',
+             imputed=None, model_name='FP', infer=None):
     """
     Args:
         graph: PyG Data with edge_index
@@ -99,6 +107,11 @@ def train_FP(graph, features, labels, observable_id, masked_id, vali_id, test_id
     """
     from sklearn.metrics import f1_score
 
+    # Label set for supervised/label-based losses. coupled protocol: train_id is None ->
+    # the feature-observed nodes (original behavior). decoupled: an independent split.
+    if train_id is None:
+        train_id = observable_id
+
     num_nodes = features.size(0)
 
     # Zero missing features
@@ -109,13 +122,17 @@ def train_FP(graph, features, labels, observable_id, masked_id, vali_id, test_id
     obs_mask[observable_id.cpu()] = True
 
     # --- Stage 1: reconstruct features via propagation (once, preprocessing) ---
-    print(f'  Feature propagation ({fp_iterations} iterations)...')
-    fp_start = time.time()
-    propagated = feature_propagation(
-        graph.edge_index, masked_features, obs_mask, num_nodes,
-        num_iterations=fp_iterations, device=device
-    ).cpu()
-    print(f'    Propagation done in {time.time()-fp_start:.1f}s')
+    # imputed: features from another imputer (e.g. SVGA); then only stage 2 runs (same classifier).
+    if imputed is not None:
+        propagated = imputed.cpu()
+    else:
+        print(f'  Feature propagation ({fp_iterations} iterations)...')
+        fp_start = time.time()
+        propagated = feature_propagation(
+            graph.edge_index, masked_features, obs_mask, num_nodes,
+            num_iterations=fp_iterations, device=device
+        ).cpu()
+        print(f'    Propagation done in {time.time()-fp_start:.1f}s')
 
     # --- Stage 2: train GNN classifier on reconstructed features ---
     graph = graph.clone()
@@ -124,6 +141,8 @@ def train_FP(graph, features, labels, observable_id, masked_id, vali_id, test_id
 
     model = SAGEClassifier(features.size(1), hidden, num_classes, dropout).to(device)
     optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    from fullbatch import make_scheduler
+    scheduler = make_scheduler(optimizer, lr_schedule, epochs)  # same LR rule as NESS
 
     # ---- Small graph: full-batch classifier training ----
     from data_loader import is_small
@@ -135,18 +154,19 @@ def train_FP(graph, features, labels, observable_id, masked_id, vali_id, test_id
             model, optimizer,
             logits_fn=lambda: model(x, ei),
             labels=labels.to(device),
-            observable_id=observable_id.to(device),
+            observable_id=train_id.to(device),  # label set
             vali_id=vali_id.to(device),
             test_id=test_id.to(device),
             device=device, epochs=epochs, patience=patience,
-            log_path=log_path, model_name='FP',
+            log_path=log_path, model_name=model_name,
+            lr_schedule=lr_schedule,
             weights_path=weights_path,
         )
 
     # ---- Large graph: NeighborLoader mini-batches ----
     train_loader = NeighborLoader(
         graph, num_neighbors=[10, 5], batch_size=batch_size,
-        input_nodes=observable_id, shuffle=True, num_workers=0,
+        input_nodes=train_id, shuffle=True, num_workers=0,
     )
 
     print(f'  Training classifier for up to {epochs} epochs (patience={patience})...')
@@ -172,6 +192,9 @@ def train_FP(graph, features, labels, observable_id, masked_id, vali_id, test_id
         avg_loss = total_loss / len(train_loader)
         epoch_time = time.time() - epoch_start
         log_entry = {'epoch': epoch, 'loss': avg_loss, 'epoch_time_s': round(epoch_time, 2)}
+
+        if scheduler is not None:
+            scheduler.step()
 
         if epoch % 5 == 0:
             val_f1, _ = _eval(model, graph, propagated, labels, vali_id, device)
@@ -201,7 +224,18 @@ def train_FP(graph, features, labels, observable_id, masked_id, vali_id, test_id
     if weights_path is not None:
         torch.save(model.state_dict(), weights_path)
 
-    test_f1, test_acc = _eval(model, graph, propagated, labels, test_id, device)
+    if infer is not None:   # inductive: new nodes + edges added, propagation recomputed on the full graph
+        from torch_geometric.data import Data
+        n = infer['num_nodes']
+        xf = infer['features'].clone().float(); xf[infer['masked_id']] = 0.0
+        obs_f = torch.zeros(n, dtype=torch.bool); obs_f[infer['observable_id']] = True
+        prop_full = feature_propagation(infer['edge_index'], xf, obs_f, n,
+                                        num_iterations=fp_iterations, device=device).cpu()
+        g_full = Data(x=prop_full, edge_index=infer['edge_index'], y=infer['labels'].cpu(), num_nodes=n)
+        test_f1, test_acc = _eval(model, g_full, prop_full, infer['labels'], infer['test_id'], device)
+        print(f'  [inductive] scored {len(infer["test_id"]):,} unseen featureless nodes')
+    else:
+        test_f1, test_acc = _eval(model, graph, propagated, labels, test_id, device)
     print(f'  Best Val F1: {best_val_f1:.4f} | Test F1: {test_f1:.4f}')
     print(f'  Total training time: {total_train_time:.1f}s ({total_train_time/60:.1f} min)')
     return best_val_f1, test_f1, test_acc

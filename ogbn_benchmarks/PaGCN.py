@@ -92,7 +92,7 @@ def train_PaGCN(graph, features, labels, observable_id, masked_id, vali_id, test
                 num_classes, device, hidden=256, dropout=0.5, lr=0.01,
                 weight_decay=5e-4, epochs=200, patience=20, num_parts=50,
                 aux_hist=False, w_hist=1.0, ssl_hops=2,
-                log_path=None, weights_path=None):
+                log_path=None, weights_path=None, train_id=None, eval_mode='full', lr_schedule='none'):
     """
     Cluster-based training (same scalability approach as our MATE_ogbn).
 
@@ -101,6 +101,11 @@ def train_PaGCN(graph, features, labels, observable_id, masked_id, vali_id, test
     """
     from sklearn.metrics import f1_score
     from data_loader import is_small
+
+    # Label set for supervised/label-based losses. coupled protocol: train_id is None ->
+    # the feature-observed nodes (original behavior). decoupled: an independent split.
+    if train_id is None:
+        train_id = observable_id
 
     num_nodes = features.size(0)
 
@@ -113,6 +118,8 @@ def train_PaGCN(graph, features, labels, observable_id, masked_id, vali_id, test
 
     obs_mask_full = torch.zeros(num_nodes, dtype=torch.bool)
     obs_mask_full[observable_id.cpu()] = True
+    train_mask_full = torch.zeros(num_nodes, dtype=torch.bool)  # label set (cls + hist)
+    train_mask_full[train_id.cpu()] = True
 
     model = PaGCN(features.size(1), hidden, num_classes, dropout).to(device)
 
@@ -127,11 +134,13 @@ def train_PaGCN(graph, features, labels, observable_id, masked_id, vali_id, test
         vals = torch.ones(ei.size(1))
         adj_sp = torch.sparse_coo_tensor(ei, vals, (num_nodes, num_nodes)).coalesce()
         target_hist_full = _compute_label_histogram(
-            adj_sp, labels.cpu(), observable_id.cpu(), num_classes, k=ssl_hops).to(device)
+            adj_sp, labels.cpu(), train_id.cpu(), num_classes, k=ssl_hops).to(device)
         hist_head = nn.Linear(hidden, num_classes).to(device)
 
     params = list(model.parameters()) + (list(hist_head.parameters()) if hist_head else [])
     optimizer = optim.Adam(params, lr=lr, weight_decay=weight_decay)
+    from fullbatch import make_scheduler
+    scheduler = make_scheduler(optimizer, lr_schedule, epochs)  # same LR rule as NESS
 
     # ---- Small graph: full-batch training ----
     if is_small(num_nodes):
@@ -143,11 +152,12 @@ def train_PaGCN(graph, features, labels, observable_id, masked_id, vali_id, test
             model, optimizer,
             logits_fn=lambda: model(x, nrm, mask),
             labels=labels.to(device),
-            observable_id=observable_id.to(device),
+            observable_id=train_id.to(device),  # label set
             vali_id=vali_id.to(device),
             test_id=test_id.to(device),
             device=device, epochs=epochs, patience=patience,
             log_path=log_path, model_name='PaGCN',
+            lr_schedule=lr_schedule,
             weights_path=weights_path,
         )
 
@@ -176,11 +186,23 @@ def train_PaGCN(graph, features, labels, observable_id, masked_id, vali_id, test
             'y': batch.y,
             'norm_adj': nrm,
             'mask': batch.node_mask.expand(-1, batch.x.size(1)),  # [n, D]
-            'obs_mask': obs_mask_full[gidx.cpu()].to(device),
+            'train_mask': train_mask_full[gidx.cpu()].to(device),
             'global_indices': gidx,
             'target_hist': target_hist_full[gidx] if target_hist_full is not None else None,
         })
     print(f'  Cached {len(cluster_cache)} clusters')
+
+    # Evaluation graph. Training is cluster-wise (METIS), which drops every edge between
+    # clusters (25.6% of ogbn-arxiv edges with 20 parts). eval_mode='full' (default) runs
+    # inference on the FULL graph in one pass, so evaluation sees every edge, as the
+    # neighbor-sampled baselines (FP, GraphSAGE) do. 'cluster' = legacy per-cluster eval.
+    if eval_mode == 'full':
+        eval_cache = [{'x': masked_features_cpu.to(device),
+                       'norm_adj': _normalize_adj(graph.edge_index, num_nodes, device),
+                       'mask': node_mask.unsqueeze(1).expand(-1, features.size(1)).to(device),
+                       'global_indices': torch.arange(num_nodes, device=device)}]
+    else:
+        eval_cache = cluster_cache
 
     print(f'  Training PaGCN for up to {epochs} epochs (patience={patience})...')
     best_val_f1 = 0.0
@@ -201,8 +223,8 @@ def train_PaGCN(graph, features, labels, observable_id, masked_id, vali_id, test
             else:
                 logits = model(c['x'], c['norm_adj'], c['mask'])
             y = c['y'].squeeze() if c['y'].dim() > 1 else c['y']
-            obs = c['obs_mask']
-            loss = F.cross_entropy(logits[obs], y[obs])  # observable nodes only
+            obs = c['train_mask']
+            loss = F.cross_entropy(logits[obs], y[obs])  # train-label nodes only
             if hist_head is not None:
                 pred_logp = F.log_softmax(hist_head(h[obs]), dim=1)
                 tgt = c['target_hist'][obs]
@@ -217,8 +239,11 @@ def train_PaGCN(graph, features, labels, observable_id, masked_id, vali_id, test
         epoch_time = time.time() - epoch_start
         log_entry = {'epoch': epoch, 'loss': avg_loss, 'epoch_time_s': round(epoch_time, 2)}
 
+        if scheduler is not None:
+            scheduler.step()
+
         if epoch % 5 == 0:
-            val_f1, _ = _eval(model, cluster_cache, labels, vali_id, device)
+            val_f1, _ = _eval(model, eval_cache, labels, vali_id, device)
             log_entry['val_f1'] = val_f1
             print(f'  Epoch {epoch}/{epochs} | Loss: {avg_loss:.4f} | Val F1: {val_f1:.4f} | {epoch_time:.1f}s')
             if val_f1 > best_val_f1:
@@ -245,7 +270,7 @@ def train_PaGCN(graph, features, labels, observable_id, masked_id, vali_id, test
     if weights_path is not None:
         torch.save(model.state_dict(), weights_path)
 
-    test_f1, test_acc = _eval(model, cluster_cache, labels, test_id, device)
+    test_f1, test_acc = _eval(model, eval_cache, labels, test_id, device)
     print(f'  Best Val F1: {best_val_f1:.4f} | Test F1: {test_f1:.4f}')
     print(f'  Total training time: {total_train_time:.1f}s ({total_train_time/60:.1f} min)')
     return best_val_f1, test_f1, test_acc

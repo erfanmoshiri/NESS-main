@@ -1,24 +1,6 @@
-data
-features
-
-__pycache__
-.claude
-
-stats
-runs
-best_model
-model
-papers
-
-benchmark_models/results
-ogbn_benchmarks/old_results
-# Under ogbn_benchmarks/results, track ONLY experiment folders (e*) and all their
-# contents; ignore every other run directory.
-ogbn_benchmarks/results/*
-!ogbn_benchmarks/results/e*/
-
-docs
-imputation_benchmarks/results
-
-TGINA Template-LaTeX
-results1
+__pycache__/
+*.pyc
+data/
+results/
+results_decoupled/
+ogbn_benchmarks/third_party/svga_models/

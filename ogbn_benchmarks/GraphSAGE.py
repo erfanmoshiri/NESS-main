@@ -39,7 +39,7 @@ def train_GraphSAGE(graph, features, labels, observable_id, masked_id, vali_id, 
                     num_classes, device, hidden=256, dropout=0.5, lr=0.01,
                     weight_decay=5e-4, epochs=200, patience=20, neighbors=[10, 5],
                     batch_size=512, aux_hist=False, w_hist=1.0, ssl_hops=2,
-                    log_path=None, weights_path=None):
+                    log_path=None, weights_path=None, train_id=None, lr_schedule='none'):
     """
     Args:
         graph: PyG Data object with edge_index
@@ -57,6 +57,11 @@ def train_GraphSAGE(graph, features, labels, observable_id, masked_id, vali_id, 
     """
     from sklearn.metrics import f1_score
     from data_loader import is_small
+
+    # Label set for supervised/label-based losses. coupled protocol: train_id is None ->
+    # the feature-observed nodes (original behavior). decoupled: an independent split.
+    if train_id is None:
+        train_id = observable_id
 
     # Zero-fill missing nodes
     masked_features = features.clone()
@@ -79,11 +84,13 @@ def train_GraphSAGE(graph, features, labels, observable_id, masked_id, vali_id, 
         vals = torch.ones(ei.size(1))
         adj_sp = torch.sparse_coo_tensor(ei, vals, (N, N)).coalesce()
         target_hist_full = _compute_label_histogram(
-            adj_sp, labels.cpu(), observable_id.cpu(), num_classes, k=ssl_hops).to(device)
+            adj_sp, labels.cpu(), train_id.cpu(), num_classes, k=ssl_hops).to(device)
         hist_head = nn.Linear(hidden, num_classes).to(device)
 
     params = list(model.parameters()) + (list(hist_head.parameters()) if hist_head else [])
     optimizer = optim.Adam(params, lr=lr, weight_decay=weight_decay)
+    from fullbatch import make_scheduler
+    scheduler = make_scheduler(optimizer, lr_schedule, epochs)  # same LR rule as NESS
 
     # ---- Small graph: full-batch training ----
     if is_small(features.size(0)):
@@ -94,11 +101,12 @@ def train_GraphSAGE(graph, features, labels, observable_id, masked_id, vali_id, 
             model, optimizer,
             logits_fn=lambda: model(x, ei),
             labels=labels.to(device),
-            observable_id=observable_id.to(device),
+            observable_id=train_id.to(device),  # label set
             vali_id=vali_id.to(device),
             test_id=test_id.to(device),
             device=device, epochs=epochs, patience=patience,
             log_path=log_path, model_name='GraphSAGE',
+            lr_schedule=lr_schedule,
             weights_path=weights_path,
         )
 
@@ -107,7 +115,7 @@ def train_GraphSAGE(graph, features, labels, observable_id, masked_id, vali_id, 
         graph,
         num_neighbors=neighbors,
         batch_size=batch_size,
-        input_nodes=observable_id,
+        input_nodes=train_id,
         shuffle=True,
         num_workers=0,
     )
@@ -147,6 +155,9 @@ def train_GraphSAGE(graph, features, labels, observable_id, masked_id, vali_id, 
         epoch_time = time.time() - epoch_start
 
         log_entry = {'epoch': epoch, 'loss': avg_loss, 'epoch_time_s': round(epoch_time, 2)}
+
+        if scheduler is not None:
+            scheduler.step()
 
         if epoch % 5 == 0:
             val_f1, _ = _eval(model, graph, masked_features, labels, vali_id, device)

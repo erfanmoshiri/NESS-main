@@ -121,6 +121,41 @@ def _load_small(name):
     return graph, adj, features, labels, num_classes
 
 
+def get_label_split(name, num_nodes, seed=72, data_root=None, ratios=(0.6, 0.2, 0.2)):
+    """
+    Label split for the DECOUPLED protocol (--split decoupled): which nodes' labels are
+    used for training / validation / testing, drawn INDEPENDENTLY of the feature mask.
+
+      ogbn-arxiv : official OGB split (time-based: train <=2017, val 2018, test >=2019).
+      small graphs: one fixed uniform random split (default 60/20/20). Drawn from a
+                    dedicated generator so it is identical across missing rates and NOT
+                    the same permutation simulate_node_missingness() uses for the
+                    feature mask (that one seeds the global RNG with `seed`).
+
+    Returns: train_id, val_id, test_id (1-D long tensors of global node ids)
+    """
+    if name == 'ogbn-arxiv':
+        import torch as _torch
+        root = data_root if (data_root and 'arxiv' in data_root) else '../data/ogbn_arxiv'
+        orig_load = _torch.load
+        _torch.load = lambda *a, **k: orig_load(*a, **{**k, 'weights_only': False})
+        try:
+            from ogb.nodeproppred import PygNodePropPredDataset
+            split = PygNodePropPredDataset(name='ogbn-arxiv', root=root).get_idx_split()
+        finally:
+            _torch.load = orig_load
+        return split['train'].long(), split['valid'].long(), split['test'].long()
+
+    if name in SMALL_DATASETS:
+        gen = torch.Generator().manual_seed(seed + 100_003)  # distinct stream from the feature mask
+        perm = torch.randperm(num_nodes, generator=gen)
+        n_tr = int(ratios[0] * num_nodes)
+        n_va = int(ratios[1] * num_nodes)
+        return perm[:n_tr], perm[n_tr:n_tr + n_va], perm[n_tr + n_va:]
+
+    raise NotImplementedError(f'decoupled label split not defined for {name}')
+
+
 def is_small(num_nodes):
     """True if the graph should be trained full-batch."""
     return num_nodes < FULL_BATCH_THRESHOLD

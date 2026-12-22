@@ -16,10 +16,21 @@ import torch.nn.functional as F
 from sklearn.metrics import f1_score
 
 
+def make_scheduler(optimizer, lr_schedule, epochs):
+    """Per-epoch LR schedule shared by all trainers. 'cosine': lr -> 0 over `epochs`
+    (CosineAnnealingLR), the same rule NESS uses; 'none': constant LR (legacy)."""
+    if lr_schedule == 'cosine':
+        import torch.optim as _optim
+        return _optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=0.0)
+    if lr_schedule == 'none':
+        return None
+    raise ValueError(f'unknown lr_schedule: {lr_schedule}')
+
+
 def train_full_batch(model, optimizer, logits_fn, labels,
                      observable_id, vali_id, test_id, device,
                      epochs=200, patience=20, log_path=None, model_name='model',
-                     weights_path=None):
+                     weights_path=None, lr_schedule='none'):
     """
     Args:
         model: nn.Module (already on device)
@@ -40,6 +51,8 @@ def train_full_batch(model, optimizer, logits_fn, labels,
     epochs_no_improve = 0
     train_start = time.time()
 
+    scheduler = make_scheduler(optimizer, lr_schedule, epochs)
+
     for epoch in range(1, epochs + 1):
         model.train()
         epoch_start = time.time()
@@ -52,6 +65,9 @@ def train_full_batch(model, optimizer, logits_fn, labels,
 
         epoch_time = time.time() - epoch_start
         log_entry = {'epoch': epoch, 'loss': loss.item(), 'epoch_time_s': round(epoch_time, 3)}
+
+        if scheduler is not None:
+            scheduler.step()
 
         if epoch % 5 == 0:
             val_f1, _ = _eval_full(model, logits_fn, labels, vali_id)

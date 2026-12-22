@@ -125,7 +125,8 @@ def train_MATE_ogbn(graph, features, labels, observable_id, masked_id,
                     hidden=128, encoder_channels=256, decoder_channels=64,
                     dropout=0.5, lr=0.001, weight_decay=5e-5,
                     epochs=200, patience=20, num_parts=50, p=0.7,
-                    log_path=None, weights_path=None):
+                    log_path=None, weights_path=None, train_id=None, eval_mode='full', lr_schedule='none',
+                    infer=None, load_weights=None, new_node_init='neighbour'):
     """
     Args:
         graph: PyG Data with edge_index
@@ -142,6 +143,11 @@ def train_MATE_ogbn(graph, features, labels, observable_id, masked_id,
     """
     from sklearn.metrics import f1_score
 
+    # Label set for supervised/label-based losses. coupled protocol: train_id is None ->
+    # the feature-observed nodes (original behavior). decoupled: an independent split.
+    if train_id is None:
+        train_id = observable_id
+
     num_nodes = features.size(0)
     feature_dim = features.size(1)
 
@@ -156,6 +162,10 @@ def train_MATE_ogbn(graph, features, labels, observable_id, masked_id,
     # Observable mask for full graph
     obs_mask_full = torch.zeros(num_nodes, dtype=torch.bool)
     obs_mask_full[observable_id.cpu()] = True
+    # Label set for the classification loss (separate from the feature mask, which
+    # decides which nodes get MATE's learnable per-node feature embeddings).
+    train_mask_full = torch.zeros(num_nodes, dtype=torch.bool)
+    train_mask_full[train_id.cpu()] = True
 
     from data_loader import is_small
 
@@ -173,6 +183,7 @@ def train_MATE_ogbn(graph, features, labels, observable_id, masked_id,
             'aug_edge_index': aug_ei,
             'global_indices': global_idx,
             'obs_mask': obs_mask_full.to(device),
+            'train_mask': train_mask_full.to(device),
             'num_nodes': num_nodes,
         }]
     else:
@@ -200,18 +211,39 @@ def train_MATE_ogbn(graph, features, labels, observable_id, masked_id,
                 'aug_edge_index': aug_ei,
                 'global_indices': global_idx,
                 'obs_mask': obs_local,
+                'train_mask': train_mask_full[global_idx.cpu()].to(device),
                 'num_nodes': batch.num_nodes,
             })
         print(f'  Cached {len(cluster_cache)} clusters')
+
+    # Evaluation graph. Training is cluster-wise (METIS), which drops every edge between
+    # clusters (25.6% of ogbn-arxiv edges with 20 parts). eval_mode='full' (default) runs
+    # inference on the FULL graph in one pass, so evaluation sees every edge, as the
+    # neighbor-sampled baselines (FP, GraphSAGE) do. 'cluster' = legacy per-cluster eval.
+    if eval_mode == 'full' and len(cluster_cache) > 1:
+        eval_cache = [{'x': masked_features_cpu.to(device),
+                       'edge_index': graph.edge_index.to(device),
+                       'global_indices': torch.arange(num_nodes, device=device),
+                       'obs_mask': obs_mask_full.to(device)}]
+    else:
+        eval_cache = cluster_cache
 
     # Build model
     model = MATEModel(num_nodes, feature_dim, hidden, num_classes,
                       encoder_channels, decoder_channels, dropout).to(device)
 
     optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    from fullbatch import make_scheduler
+    scheduler = make_scheduler(optimizer, lr_schedule, epochs)  # same LR rule as NESS
 
     print(f'  Training MATE for up to {epochs} epochs (patience={patience})...')
     best_val_f1 = 0.0
+    if load_weights is not None:
+        # evaluation only (e.g. to recover a run whose final evaluation crashed): load trained weights, skip training
+        model.load_state_dict(torch.load(load_weights, map_location=device))
+        epochs, epoch = 0, 0
+        best_val_f1, _ = _eval(model, eval_cache, labels, vali_id, device, obs_mask_full)
+        print(f'  Loaded trained weights from {load_weights} (training skipped); val F1 {best_val_f1:.4f}')
     best_state = None
     epochs_no_improve = 0
     train_start = time.time()
@@ -266,11 +298,11 @@ def train_MATE_ogbn(graph, features, labels, observable_id, masked_id,
             # Barlow Twins contrastive loss
             loss_con = _barlow_twins(z1, z2)
 
-            # Classification loss — only on OBSERVABLE nodes (avoid label leakage)
+            # Classification loss — only on train-label nodes (no val/test label leakage)
             y = cluster['y'].squeeze() if cluster['y'].dim() > 1 else cluster['y']
-            obs_mask = cluster['obs_mask']
+            train_mask = cluster['train_mask']
             logits = model.forward_classifier(z)
-            loss_cls = F.cross_entropy(logits[obs_mask], y[obs_mask])
+            loss_cls = F.cross_entropy(logits[train_mask], y[train_mask])
 
             # Weight down contrastive so classification signal is not drowned
             loss_total = loss_edge + loss_con + loss_cls
@@ -295,8 +327,11 @@ def train_MATE_ogbn(graph, features, labels, observable_id, masked_id,
             'epoch_time_s': round(epoch_time, 2),
         }
 
+        if scheduler is not None:
+            scheduler.step()
+
         if epoch % 5 == 0:
-            val_f1, _ = _eval(model, cluster_cache, labels, vali_id, device, obs_mask_full)
+            val_f1, _ = _eval(model, eval_cache, labels, vali_id, device, obs_mask_full)
             log_entry['val_f1'] = val_f1
             print(f'  Epoch {epoch}/{epochs} | '
                   f'Total: {epoch_losses["total"]/n:.3f} '
@@ -329,7 +364,38 @@ def train_MATE_ogbn(graph, features, labels, observable_id, masked_id,
     if weights_path is not None:
         torch.save(model.state_dict(), weights_path)
 
-    test_f1, test_acc = _eval(model, cluster_cache, labels, test_id, device, obs_mask_full)
+    if infer is not None:
+        # Inductive: new nodes have no trained vector. Fair init (06): the mean of their trained
+        # featureless neighbours' vectors; if none, the mean of all trained featureless vectors.
+        n, n_old = infer['num_nodes'], num_nodes
+        ei = infer['edge_index'].to(device)
+        old_emb = model.node_embeddings.weight.data
+        trained = torch.zeros(n, dtype=torch.bool, device=device)
+        trained[masked_id.to(device)] = True                    # old featureless nodes (vectors actually used)
+        full = torch.zeros(n, old_emb.size(1), device=device); full[:n_old] = old_emb
+        src, dst = ei[0], ei[1]
+        use = trained[src] & (dst >= n_old)
+        agg = torch.zeros_like(full).index_add_(0, dst[use], full[src[use]])
+        cnt = torch.zeros(n, device=device).index_add_(0, dst[use], torch.ones(int(use.sum()), device=device))
+        glob = old_emb[masked_id.to(device)].mean(0)
+        new_rows = torch.arange(n_old, n, device=device)
+        if new_node_init == 'global':     # analysis: ignore neighbours, every new node gets the global mean
+            full[new_rows] = glob.expand(len(new_rows), -1)
+        else:
+            full[new_rows] = torch.where(cnt[new_rows, None] > 0, agg[new_rows] / cnt[new_rows, None].clamp(min=1),
+                                         glob.expand(len(new_rows), -1))
+        print(f'  [inductive] new-node init: {new_node_init}')
+        print(f'  [inductive] new-node vectors: {int((cnt[new_rows] > 0).sum()):,} from trained neighbours, '
+              f'{int((cnt[new_rows] == 0).sum()):,} global mean')
+        model.node_embeddings = torch.nn.Embedding.from_pretrained(full, freeze=True)
+        xf = infer['features'].clone().float(); xf[infer['masked_id']] = 0.0
+        obs_f = torch.zeros(n, dtype=torch.bool); obs_f[infer['observable_id']] = True
+        full_cache = [{'x': xf.to(device), 'edge_index': ei,
+                       'global_indices': torch.arange(n, device=device), 'obs_mask': obs_f.to(device)}]
+        test_f1, test_acc = _eval(model, full_cache, infer['labels'].to(device), infer['test_id'], device, obs_f)
+        print(f'  [inductive] scored {len(infer["test_id"]):,} unseen featureless nodes')
+    else:
+        test_f1, test_acc = _eval(model, eval_cache, labels, test_id, device, obs_mask_full)
     print(f'  Best Val F1: {best_val_f1:.4f} | Test F1: {test_f1:.4f}')
     print(f'  Total training time: {total_train_time:.1f}s '
           f'({total_train_time/60:.1f} min) over {epoch} epochs')
